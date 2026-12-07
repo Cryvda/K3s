@@ -1,0 +1,230 @@
+# Развёртывание Rocket.Chat на собственном сервере
+
+Полное пошаговое руководство по развёртыванию собственного экземпляра Rocket.Chat с помощью Docker Compose, репликасета MongoDB, внешнего реверс-прокси Nginx и локального DNS на MikroTik.
+
+Руководство описывает реальное развёртывание с нуля, включая подводные камни, с которыми пришлось столкнуться, и способы их устранения.
+
+## Архитектура
+
+```
+Браузер ──> http://rocketchat.home
+              │
+              ▼
+        Nginx (внешняя ВМ)          ──> локальная DNS-запись на MikroTik
+              │
+              ▼
+        Docker-хост (10.10.0.16:3000)
+              │
+              ├── rocketchat        (registry.rocket.chat/rocketchat/rocket.chat:6.13.1)
+              └── rocketchat-mongo  (mongo:4.4, репликасет rs01)
+```
+
+## Шаг 1. Подготовка Docker-хоста
+
+На машине, где будет работать Rocket.Chat:
+
+```bash
+mkdir -p /opt/rocketchat && cd /opt/rocketchat
+```
+
+Проверьте, что Docker и Compose установлены:
+
+```bash
+docker --version && docker compose version
+```
+
+## Шаг 2. Создание `docker-compose.yml`
+
+Ключевые моменты: MongoDB запускается с флагом репликасета (обязателен для Rocket.Chat из-за oplog), определён healthcheck, а `depends_on` с условием `service_healthy` не даёт Rocket.Chat стартовать раньше готовности базы данных.
+
+```yaml
+services:
+  mongodb:
+    image: mongo:4.4
+    container_name: rocketchat-mongo
+    restart: unless-stopped
+    command: ["mongod", "--replSet", "rs01", "--bind_ip_all", "--smallfiles", "--oplogSize", "128"]
+    volumes:
+      - ./data/mongo:/data/db
+    healthcheck:
+      test: mongosh --eval "db.adminCommand('ping')" || exit 1
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  rocketchat:
+    image: registry.rocket.chat/rocketchat/rocket.chat:6.13.1
+    container_name: rocketchat
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    environment:
+      - ROOT_URL=http://rocketchat.home
+      - MONGO_URL=mongodb://mongodb:27017/rocketchat?replicaSet=rs01
+      - MONGO_OPLOG_URL=mongodb://mongodb:27017/local?replicaSet=rs01
+      - PORT=3000
+```
+
+**Жёсткие правила (чтобы не столкнуться с проблемами, описанными ниже):**
+
+- В блоке `environment` должно быть **ровно две** переменные MONGO: `MONGO_URL` и `MONGO_OPLOG_URL`. Без дублей и без опечаток вроде `MONGO_ULR` (опечатка в имени переменной создаёт «мёртвую» запись и сильно запутывает отладку).
+- Имя хоста в URL должно совпадать с **именем сервиса** в compose-файле (`mongodb`), а не с именем контейнера (`rocketchat-mongo`).
+- В корне проекта не должно быть файлов `.env` или `docker-compose.override.yml` со старыми переменными.
+- При деплое через Portainer задавайте переменные **только** в YAML-редакторе стека — не в поле Environment. Portainer хранит их отдельно и подмешивает в каждый деплой (именно так удалённая строка `MONGO_URL=mongodb://mongo:27017/...` «воскресла»).
+
+## Шаг 3. Запуск стека и инициализация репликасета
+
+```bash
+cd /opt/rocketchat
+docker compose up -d
+```
+
+Дождитесь, пока `rocketchat-mongo` перейдёт в статус `healthy`, затем один раз инициализируйте репликасет:
+
+```bash
+docker exec rocketchat-mongo mongosh --eval "rs.initiate({_id: 'rs01', members: [{_id: 0, host: 'mongodb:27017'}]})"
+```
+
+Проверка:
+
+```bash
+docker exec rocketchat-mongo mongosh --eval "rs.status().ok"
+```
+
+Ответ `1` означает, что репликасет готов. Если база перезапускается с существующими данными и репликасет уже инициализирован, этот шаг пропускается (повторный запуск `rs.initiate` просто вернёт ошибку `already initialized` — это нормально).
+
+## Шаг 4. Проверка запуска Rocket.Chat
+
+```bash
+docker exec rocketchat env | grep -i mongo
+```
+
+Ожидаемый вывод — ровно две строки:
+
+```text
+MONGO_URL=mongodb://mongodb:27017/rocketchat?replicaSet=rs01
+MONGO_OPLOG_URL=mongodb://mongodb:27017/local?replicaSet=rs01
+```
+
+```bash
+docker compose logs --tail 50 rocketchat
+curl -I http://127.0.0.1:3000
+```
+
+В логах должна быть строка `SERVER RUNNING`; `curl` должен вернуть `HTTP/1.1 200 OK`. В свежих логах не должно быть ошибок `EAI_AGAIN` или `hostname: 'mongo'` (если есть — в окружение снова попала старая переменная, см. раздел «Устранение проблем»).
+
+**Важный нюанс, который сэкономил нам время:** если изменения в compose «не применяются», контейнер нужно **пересоздать** (`docker compose down && docker compose up -d`), а не просто перезапустить. Перезапуск не обновляет переменные окружения, зашитые в контейнер.
+
+## Шаг 5. Nginx на отдельной ВМ (реверс-прокси)
+
+На ВМ с Nginx — два файла:
+
+**`/etc/nginx/conf.d/upstreams.conf`:**
+
+```nginx
+upstream rocketchat_local {
+    server 10.10.0.16:3000;
+}
+```
+
+**`/etc/nginx/sites-available/rocket`:**
+
+```nginx
+server {
+    listen 80;
+    server_name rocketchat.home;
+
+    location / {
+        proxy_pass http://rocketchat_local;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_redirect off;
+    }
+}
+```
+
+Заголовки `Upgrade`/`Connection` обязательны — без них чат работает, но без WebSocket (нет обмена сообщениями в реальном времени).
+
+Включение и проверка:
+
+```bash
+ln -s /etc/nginx/sites-available/rocket /etc/nginx/sites-enabled/rocket
+nginx -t && systemctl reload nginx
+```
+
+Проверка прокси с самой ВМ (DNS пока не нужен):
+
+```bash
+curl -I -H "Host: rocketchat.home" http://127.0.0.1/
+```
+
+Ответ `200 OK` с заголовком `X-Instance-ID` подтверждает, что прокси-цепочка работает.
+
+## Шаг 6. DNS на MikroTik
+
+Сначала просмотрите существующие записи, чтобы не создать дубли:
+
+```bash
+/ip dns static print
+/ip dns print
+```
+
+Затем добавьте запись, указывающую на **ВМ с Nginx** (не на Docker-хост):
+
+```bash
+/ip dns static add name=rocketchat.home address=<IP_NGINX>
+```
+
+И проверьте:
+
+```bash
+:put [:resolve rocketchat.home]
+```
+
+Условия, при которых клиенты действительно получат эту запись:
+
+- в `/ip dns` установлено `allow-remote-requests: yes`;
+- DHCP-сервер выдаёт клиентам сам MikroTik в качестве DNS (`IP -> DHCP Server -> Networks`), а не `8.8.8.8` — иначе локальное имя не разрешится.
+
+Проверка с клиентской машины: `nslookup rocketchat.home` — в ответе должен быть IP ВМ с Nginx.
+
+## Шаг 7. Первый вход
+
+Откройте `http://rocketchat.home` — появится мастер настройки (4 шага):
+
+1. **Администратор**: полное имя, логин, email, пароль. **В логине не должно быть `@`** — символ собаки не проходит валидацию с ошибкой «Введённое имя пользователя недействительно».
+2. **Данные об организации**.
+3. **Регистрация в Rocket.Chat Cloud** — необязательна (нужна для мобильных push-уведомлений и Marketplace; на изолированных сетях пропускается).
+4. **Подтверждение и вход**.
+
+## Устранение проблем (уроки, извлечённые на практике)
+
+- **Старые переменные окружения переживают правку compose.** Контейнер мог быть создан из другого источника (стек Portainer, `.env`, override-файл). Проверьте фактический файл-источник:
+
+  ```bash
+  docker inspect rocketchat --format '{{index .Config.Labels "com.docker.compose.project.config_files"}}'
+  docker inspect rocketchat --format '{{index .Config.Labels "com.docker.compose.project.working_dir"}}'
+  ```
+
+- **Опечатка в имени переменной** (`MONGO_ULR` вместо `MONGO_URL`) живёт в окружении как отдельная переменная и маскирует реальную проблему. Выгрузите полное окружение командой `docker inspect rocketchat --format '{{json .Config.Env}}'`.
+- **Гонка при старте.** Если Rocket.Chat стартует раньше готовности репликасета, спасают healthcheck и `depends_on: condition: service_healthy`.
+- **`docker compose restart` не обновляет переменные окружения** — только пересоздание контейнера.
+- **Дубли `MONGO_URL`:** побеждает последняя в окружении, поэтому старое значение `mongodb://mongo:27017/...` молча перекрывает корректное. Устраните источник, затем выполните `docker compose down && docker compose up -d`.
+
+## Что дальше
+
+- **HTTPS:** конфигурация Nginx уже передаёт `X-Forwarded-Proto` — выпустите сертификат Let's Encrypt (certbot), добавьте `listen 443 ssl` и редирект с порта 80. Для домена `.home` понадобится локальный CA или реальный домен с DNS challenge.
+- **Обновление MongoDB:** версия 4.4 объявлена устаревшей в Rocket.Chat 7+ (предупреждение видно в логах). Путь: бэкап `./data/mongo` -> поэтапное обновление 4.4 -> 5.0 -> 6.0 со сменой образа и пересозданием стека на каждом шаге.
+- **Бэкапы:** volume `./data/mongo` — единственное хранилище истории чата — включите в регулярную процедуру резервного копирования.
+
+## Лицензия
+
+MIT
